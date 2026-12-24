@@ -1,7 +1,7 @@
 "
 I am a sources manager that keeps the source code of the image in a Soil database instead of the .sources and .changes files.
 
-A source pointer I hand out has bit 39 set (see #pointerTag); the rest is the id of a SoilSourceEntry in my store. Any other pointer is a legacy pointer into the .sources or .changes file, and I forward it to fallback, the FilesSourcesManager that was current when I was installed. This lets me take over a running image without converting it.
+A source pointer I hand out has bit 39 set (see #pointerTag); the rest is the index of the Soil object id of a SoilCodeVersion, so reading a source needs no lookup. Any other pointer is a legacy pointer into the .sources or .changes file, and I forward it to fallback, the FilesSourcesManager that was current when I was installed. This lets me take over a running image without converting it.
 
 	SoilSourcesManager install.            ""new code goes to Soil from now on""
 	SoilSourcesManager current importAll.  ""optional: move all existing sources to Soil too""
@@ -81,20 +81,28 @@ SoilSourcesManager >> allMethodsDo: aBlock [
 	SystemNavigation default allBehaviorsDo: [ :behavior | behavior methodsDo: aBlock ]
 ]
 
-{ #category : 'private' }
-SoilSourcesManager >> at: aSourcePointer soil: soilBlock legacy: legacyBlock [
-	"Evaluate soilBlock with the entry if aSourcePointer is in Soil (answering nil if the entry is missing), else legacyBlock"
-
-	^ (self isSoilPointer: aSourcePointer)
-		  ifTrue: [ (self entryAt: aSourcePointer) ifNotNil: [ :entry | soilBlock value: entry ] ]
-		  ifFalse: [ legacyBlock value ]
-]
-
 { #category : 'versions' }
 SoilSourcesManager >> changeRecordsFor: aMethod [
-	"Answer the versions of aMethod, newest first, for the version browser"
+	"Answer the versions of aMethod, newest first, as the version browser wants them: the ones in Soil, then the ones the fallback finds in its files"
 
-	^ self versionsFrom: aMethod sourcePointer className: aMethod methodClass instanceSide name isMeta: aMethod methodClass isMeta
+	| records pointer className isMeta |
+	pointer := aMethod sourcePointer.
+	className := aMethod methodClass instanceSide name.
+	isMeta := aMethod methodClass isMeta.
+	records := OrderedCollection new.
+	(self isSoilPointer: pointer) ifTrue: [
+		store versionsFrom: (self indexFromPointer: pointer) do: [ :version |
+			records add: ((RGMethodDefinition named: aMethod selector)
+				 parentName: aMethod methodClass name;
+				 isMeta: isMeta;
+				 sourceCode: version source;
+				 protocol: version protocol;
+				 stamp: version timestamp;
+				 yourself).
+			pointer := version legacyPrior ] ].
+	((self isLegacyPointer: pointer) and: [ fallback respondsTo: #changeRecordsFrom:className:isMeta: ]) ifTrue: [
+		records addAll: (fallback changeRecordsFrom: pointer className: className isMeta: isMeta) ].
+	^ records
 ]
 
 { #category : 'system startup' }
@@ -106,14 +114,9 @@ SoilSourcesManager >> closeStore [
 { #category : 'accessing' }
 SoilSourcesManager >> commentTimeStampAt: aSourcePointer [
 
-	^ (self at: aSourcePointer soil: [ :entry | entry timestamp ] legacy: [ fallback commentTimeStampAt: aSourcePointer ]) ifNil: [
-		  '' ]
-]
-
-{ #category : 'private' }
-SoilSourcesManager >> currentStamp [
-
-	^ DateAndTime now asString
+	^ (self isSoilPointer: aSourcePointer)
+		  ifTrue: [ self timeStampAt: aSourcePointer ]
+		  ifFalse: [ fallback commentTimeStampAt: aSourcePointer ]
 ]
 
 { #category : 'accessing' }
@@ -139,23 +142,19 @@ SoilSourcesManager >> defaultDatabasePathFor: anImageName [
 
 { #category : 'writing' }
 SoilSourcesManager >> deferFlushDuring: aBlock [
-	"Commit the sources written during aBlock in one Soil transaction. Monticello loads go through here"
+	"Write the sources of aBlock in one Soil transaction. Monticello loads go through here"
 
-	^ store batchDuring: aBlock
+	store beginBatch.
+	^ aBlock ensure: [
+		  [ store endBatch ]
+			  on: Error
+			  do: [ :error | self logFailure: error ] ]
 ]
 
 { #category : 'writing' }
 SoilSourcesManager >> ensureFlushing [
 
 	store flush
-]
-
-{ #category : 'accessing' }
-SoilSourcesManager >> entryAt: aSourcePointer [
-	"Answer the SoilSourceEntry aSourcePointer points to, or nil"
-
-	(self isSoilPointer: aSourcePointer) ifFalse: [ ^ nil ].
-	^ store entryAt: (self idFromPointer: aSourcePointer)
 ]
 
 { #category : 'accessing' }
@@ -168,12 +167,6 @@ SoilSourcesManager >> fallback [
 SoilSourcesManager >> fallback: aSourcesManager [
 
 	fallback := aSourcesManager
-]
-
-{ #category : 'private - pointers' }
-SoilSourcesManager >> idFromPointer: aSourcePointer [
-
-	^ aSourcePointer - self class pointerTag
 ]
 
 { #category : 'copying' }
@@ -192,71 +185,80 @@ SoilSourcesManager >> imageMovedWithNewName: newNameWithoutSuffix [
 ]
 
 { #category : 'import' }
-SoilSourcesManager >> import: aMethod into: newPointers [
-	"Add an entry for the legacy source of aMethod, once for all the methods that share it, as the users of a trait do"
-
-	| pointer source origin |
-	pointer := aMethod sourcePointer.
-	(newPointers includesKey: pointer) ifTrue: [ ^ self ].
-	source := (fallback sourceCodeAt: pointer) ifNil: [ ^ self ].
-	origin := aMethod origin.
-	newPointers at: pointer put: (self pointerForId: (store add: (SoilMethodSourceEntry new
-		   className: origin instanceSide name;
-		   isMeta: origin isMeta;
-		   selector: aMethod selector;
-		   protocol: aMethod protocolName;
-		   source: source asString;
-		   timestamp: (fallback timeStampAt: pointer);
-		   prior: pointer;
-		   yourself)))
-]
-
-{ #category : 'import' }
 SoilSourcesManager >> importAll [
-	"Copy into Soil the sources of all methods and class comments that are still in the fallback's files, and point to the copies. Each copy keeps the file pointer as its prior, so the history from before stays reachable while the files are there"
+	"Copy into Soil the classes, and the sources of all methods and class comments that are still in the files of the fallback, and point to the copies. The history from before stays reachable as long as the files are there"
 
 	self
+		importClasses;
 		importMethods;
-		importComments
+		importTraitCopies
 ]
 
 { #category : 'import' }
-SoilSourcesManager >> importComments [
+SoilSourcesManager >> importClasses [
 
-	| classes newPointers |
-	classes := OrderedCollection new.
-	self allCommentedClassesDo: [ :class | (self isLegacyPointer: class commentSourcePointer) ifTrue: [ classes add: class ] ].
-	newPointers := Dictionary new.
-	store batchDuring: [
-		classes do: [ :class |
-			| pointer |
-			pointer := class commentSourcePointer.
+	self inBatchesOver: Smalltalk allClassesAndTraits do: [ :class |
+		| pointer |
+		self writeClassCreation: class.
+		pointer := class commentSourcePointer.
+		(self isLegacyPointer: pointer) ifTrue: [
 			(fallback sourceCodeAt: pointer) ifNotNil: [ :comment |
-				newPointers at: class put: (self pointerForId: (store add: (SoilClassCommentEntry new
-					   className: class name;
-					   comment: comment asString;
-					   timestamp: (fallback commentTimeStampAt: pointer);
-					   prior: pointer;
-					   yourself))) ] ] ].
-	newPointers keysAndValuesDo: [ :class :pointer | class commentSourcePointer: pointer ].
-	^ newPointers size
+				self
+					writeCommentVersion: (self
+						 versionOf: comment
+						 timestamp: (fallback commentTimeStampAt: pointer)
+						 protocol: nil
+						 legacyPrior: pointer)
+					of: class ] ] ]
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> importMethod: aMethod [
+
+	| pointer |
+	pointer := aMethod sourcePointer.
+	(fallback sourceCodeAt: pointer) ifNotNil: [ :source |
+		self
+			writeVersion: (self
+				 versionOf: source
+				 timestamp: (fallback timeStampAt: pointer)
+				 protocol: aMethod protocolName
+				 legacyPrior: pointer)
+			of: aMethod ]
 ]
 
 { #category : 'import' }
 SoilSourcesManager >> importMethods [
-	"Import in batches of 5000, one Soil transaction each; a batch is pointed to only once it is committed"
 
-	| methods newPointers stream |
-	methods := OrderedCollection new.
-	self allMethodsDo: [ :method | (self isLegacyPointer: method sourcePointer) ifTrue: [ methods add: method ] ].
-	newPointers := Dictionary new.
-	stream := methods readStream.
-	[ stream atEnd ] whileFalse: [
-		| batch |
-		batch := stream next: 5000.
-		store batchDuring: [ batch do: [ :method | self import: method into: newPointers ] ].
-		batch do: [ :method | newPointers at: method sourcePointer ifPresent: [ :pointer | method sourcePointer: pointer ] ] ].
-	^ newPointers size
+	self inBatchesOver: (self legacyMethodsSelect: [ :method | method isFromTrait not ]) do: [ :method | self importMethod: method ]
+]
+
+{ #category : 'import' }
+SoilSourcesManager >> importTraitCopies [
+	"The copies of a trait method in the users of the trait share its version. A copy with a source of its own, as an alias has, is imported as a method of the user"
+
+	self inBatchesOver: (self legacyMethodsSelect: [ :method | method isFromTrait ]) do: [ :method |
+		| original |
+		original := method origin compiledMethodAt: method selector ifAbsent: [ nil ].
+		(original isNotNil and: [
+			 (self isSoilPointer: original sourcePointer) and: [
+				 (self sourceCodeAt: original sourcePointer) = (fallback sourceCodeAt: method sourcePointer) ] ])
+			ifTrue: [ self point: method to: original sourcePointer ]
+			ifFalse: [ self importMethod: method ] ]
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> inBatchesOver: aCollection do: aBlock [
+
+	| stream |
+	stream := aCollection asOrderedCollection readStream.
+	[ stream atEnd ] whileFalse: [ store batchDuring: [ (stream next: 5000) do: aBlock ] ]
+]
+
+{ #category : 'private - pointers' }
+SoilSourcesManager >> indexFromPointer: aSourcePointer [
+
+	^ aSourcePointer - self class pointerTag
 ]
 
 { #category : 'private - pointers' }
@@ -273,30 +275,28 @@ SoilSourcesManager >> isSoilPointer: aSourcePointer [
 ]
 
 { #category : 'private' }
-SoilSourcesManager >> legacyPriorOf: anEntry [
-	"Answer the first pointer in the history of anEntry that is not in Soil, or 0"
+SoilSourcesManager >> legacyMethodsSelect: aBlock [
 
-	| pointer seen |
-	seen := Set new.
-	pointer := anEntry prior.
-	[ (self isSoilPointer: pointer) and: [ (seen includes: pointer) not ] ] whileTrue: [
-		seen add: pointer.
-		pointer := (self entryAt: pointer) ifNotNil: [ :entry | entry prior ] ].
-	^ (self isLegacyPointer: pointer)
-		  ifTrue: [ pointer ]
-		  ifFalse: [ 0 ]
+	| methods |
+	methods := OrderedCollection new.
+	self allMethodsDo: [ :method |
+		((self isLegacyPointer: method sourcePointer) and: [ aBlock value: method ]) ifTrue: [ methods add: method ] ].
+	^ methods
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> legacyPriorOf: aSourcePointer [
+	"Answer the pointer into the files the history at aSourcePointer goes back to, or 0"
+
+	| pointer |
+	store versionsFrom: (self indexFromPointer: aSourcePointer) do: [ :version | pointer := version legacyPrior ].
+	^ pointer ifNil: [ 0 ]
 ]
 
 { #category : 'private' }
 SoilSourcesManager >> logFailure: anError [
 
-	Transcript crShow: 'SoilSourcesManager: ' , anError description
-]
-
-{ #category : 'private' }
-SoilSourcesManager >> normalizePointer: aSourcePointerOrNil [
-
-	^ (aSourcePointerOrNil isNil or: [ aSourcePointerOrNil = 0 ]) ifFalse: [ aSourcePointerOrNil ]
+	Transcript newLineShow: 'SoilSourcesManager: ' , anError description
 ]
 
 { #category : 'system startup' }
@@ -307,18 +307,26 @@ SoilSourcesManager >> openStore [
 ]
 
 { #category : 'private - pointers' }
-SoilSourcesManager >> pointerForId: anId [
+SoilSourcesManager >> point: aMethod to: aSourcePointer [
+	"A method doing an FFI call is replaced by a generated one when it first runs, and put back when the image starts. So the original has to get the pointer, too"
 
-	^ self class pointerTag + anId
+	aMethod sourcePointer: aSourcePointer.
+	aMethod propertyAt: #ffiNonCompiledMethod ifPresent: [ :original | original sourcePointer: aSourcePointer ]
+]
+
+{ #category : 'private - pointers' }
+SoilSourcesManager >> pointerForIndex: anIndex [
+
+	^ self class pointerTag + anIndex
 ]
 
 { #category : 'accessing' }
 SoilSourcesManager >> protocolAt: aSourcePointer [
 
-	^ (self
-		   at: aSourcePointer
-		   soil: [ :entry | entry isMethodSource ifTrue: [ entry protocol ] ]
-		   legacy: [ fallback protocolAt: aSourcePointer ]) ifNil: [ 'unfound protocol' ]
+	| protocol |
+	(self isSoilPointer: aSourcePointer) ifFalse: [ ^ fallback protocolAt: aSourcePointer ].
+	protocol := (self versionAt: aSourcePointer) ifNotNil: [ :version | version protocol ].
+	^ protocol ifNil: [ 'unfound protocol' ]
 ]
 
 { #category : 'querying' }
@@ -328,9 +336,6 @@ SoilSourcesManager >> reportString [
 		  stream
 			  nextPutAll: 'Soil sources: ';
 			  nextPutAll: store path fullName;
-			  nextPutAll: ' (';
-			  print: store size;
-			  nextPutAll: ' entries)';
 			  cr;
 			  nextPutAll: 'Fallback: ';
 			  nextPutAll: fallback reportString ]
@@ -352,7 +357,8 @@ SoilSourcesManager >> shutDown [
 { #category : 'accessing' }
 SoilSourcesManager >> sourceCodeAt: aSourcePointer [
 
-	^ self at: aSourcePointer soil: [ :entry | entry string ] legacy: [ fallback sourceCodeAt: aSourcePointer ]
+	(self isSoilPointer: aSourcePointer) ifFalse: [ ^ fallback sourceCodeAt: aSourcePointer ].
+	^ (self versionAt: aSourcePointer) ifNotNil: [ :version | version source ]
 ]
 
 { #category : 'system startup' }
@@ -372,26 +378,51 @@ SoilSourcesManager >> store [
 { #category : 'accessing' }
 SoilSourcesManager >> timeStampAt: aSourcePointer [
 
-	^ (self at: aSourcePointer soil: [ :entry | entry timestamp ] legacy: [ fallback timeStampAt: aSourcePointer ]) ifNil: [ '' ]
+	(self isSoilPointer: aSourcePointer) ifFalse: [ ^ fallback timeStampAt: aSourcePointer ].
+	^ (self versionAt: aSourcePointer) ifNil: [ '' ] ifNotNil: [ :version | version timestamp ifNil: [ '' ] ]
 ]
 
-{ #category : 'versions' }
-SoilSourcesManager >> versionsFrom: aSourcePointer className: aClassName isMeta: aBoolean [
-	"Answer the versions of a method or class comment, newest first: the entries in Soil, then the change records the fallback finds in its files"
+{ #category : 'accessing' }
+SoilSourcesManager >> versionAt: aSourcePointer [
+	"Answer the SoilCodeVersion aSourcePointer points to, or nil"
 
-	| versions pointer seen |
-	versions := OrderedCollection new.
-	seen := Set new.
-	pointer := aSourcePointer.
-	[ (self isSoilPointer: pointer) and: [ (seen includes: pointer) not ] ] whileTrue: [
-		| entry |
-		seen add: pointer.
-		entry := (self entryAt: pointer) ifNil: [ ^ versions ].
-		versions add: entry.
-		pointer := entry prior ].
-	((self isLegacyPointer: pointer) and: [ fallback respondsTo: #changeRecordsFrom:className:isMeta: ]) ifTrue: [
-		versions addAll: (fallback changeRecordsFrom: pointer className: aClassName isMeta: aBoolean) ].
-	^ versions
+	^ store versionAt: (self indexFromPointer: aSourcePointer)
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> versionOf: aString timestamp: aTimestamp protocol: aProtocol legacyPrior: aSourcePointer [
+
+	^ SoilCodeVersion new
+		  source: aString asString;
+		  timestamp: aTimestamp;
+		  protocol: aProtocol;
+		  legacyPrior: ((self isLegacyPointer: aSourcePointer) ifTrue: [ aSourcePointer ]);
+		  yourself
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> writeBackCommentOf: aClass [
+
+	| pointer |
+	pointer := aClass commentSourcePointer.
+	(self versionAt: pointer) ifNotNil: [ :version |
+		aClass commentSourcePointer: (self legacyPriorOf: pointer).
+		fallback writeComment: version source stamp: version timestamp of: aClass ]
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> writeBackMethod: aMethod [
+
+	| pointer |
+	pointer := aMethod sourcePointer.
+	(self versionAt: pointer) ifNotNil: [ :version |
+		fallback
+			writeSource: version source
+			of: aMethod
+			withFooter: ''
+			protocol: version protocol
+			timestamp: version timestamp
+			priorSourcePointer: (self legacyPriorOf: pointer) ]
 ]
 
 { #category : 'import' }
@@ -405,93 +436,122 @@ SoilSourcesManager >> writeBackToFallback [
 			| pointer |
 			pointer := method sourcePointer.
 			(self isSoilPointer: pointer) ifTrue: [
-				written at: pointer ifPresent: [ :newPointer | method sourcePointer: newPointer ] ifAbsent: [
-					(self entryAt: pointer) ifNotNil: [ :entry |
-						fallback
-							writeSource: entry source
-							of: method
-							withFooter: ''
-							protocol: entry protocol
-							timestamp: entry timestamp
-							priorSourcePointer: (self legacyPriorOf: entry).
-						written at: pointer put: method sourcePointer ] ] ] ].
+				written at: pointer ifAbsentPut: [
+					self writeBackMethod: method.
+					method sourcePointer ].
+				self point: method to: (written at: pointer) ] ].
 		self allCommentedClassesDo: [ :class |
-			(self entryAt: class commentSourcePointer) ifNotNil: [ :entry |
-				class commentSourcePointer: (self legacyPriorOf: entry).
-				fallback writeComment: entry comment stamp: entry timestamp of: class ] ] ]
+			(self isSoilPointer: class commentSourcePointer) ifTrue: [ self writeBackCommentOf: class ] ] ]
 ]
 
 { #category : 'logging' }
 SoilSourcesManager >> writeClassCreation: aClass [
 
-	store add: (SoilClassDefinitionEntry new
-		 className: aClass instanceSide name;
-		 definition: aClass definitionString;
-		 timestamp: self currentStamp;
-		 yourself)
+	| className definition |
+	className := aClass instanceSide originalName.
+	definition := aClass instanceSide definitionString.
+	store write: [ :model :transaction |
+		model defineClassNamed: className as: definition in: transaction.
+		nil ]
 ]
 
 { #category : 'logging' }
 SoilSourcesManager >> writeClassRemoved: aClass [
+	"The class is obsolete by now, its name starts with AnObsolete"
 
-	store add: (SoilClassRemovedEntry new
-		 className: aClass instanceSide name;
-		 timestamp: self currentStamp;
-		 yourself)
+	| className |
+	className := aClass instanceSide originalName.
+	store write: [ :model :transaction |
+		model removeClassNamed: className.
+		nil ]
 ]
 
 { #category : 'logging' }
 SoilSourcesManager >> writeClassRenamed: aClass oldName: aString [
 
-	store add: (SoilClassRenamedEntry new
-		 className: aClass instanceSide name;
-		 oldName: aString;
-		 timestamp: self currentStamp;
-		 yourself)
+	| newName definition |
+	newName := aClass instanceSide name.
+	definition := aClass instanceSide definitionString.
+	store write: [ :model :transaction |
+		model
+			renameClassNamed: aString to: newName in: transaction;
+			defineClassNamed: newName as: definition in: transaction.
+		nil ]
 ]
 
 { #category : 'writing' }
 SoilSourcesManager >> writeComment: aString stamp: aStamp of: aClass [
+	"A class has no place to keep a comment that is not written yet, so this does not wait for the end of a batch"
 
-	| id |
-	id := store add: (SoilClassCommentEntry new
-		       className: aClass instanceSide name;
-		       comment: aString asString;
-		       timestamp: aStamp;
-		       prior: (self normalizePointer: aClass commentSourcePointer);
-		       yourself).
-	aClass commentSourcePointer: (self pointerForId: id)
+	self
+		writeCommentVersion: (self
+			 versionOf: aString
+			 timestamp: aStamp
+			 protocol: nil
+			 legacyPrior: aClass commentSourcePointer)
+		of: aClass.
+	store flush
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> writeCommentVersion: aVersion of: aClass [
+
+	| className |
+	className := aClass instanceSide originalName.
+	store
+		write: [ :model :transaction | model addCommentVersion: aVersion toClassNamed: className in: transaction ]
+		whenCommitted: [ :index | aClass commentSourcePointer: (self pointerForIndex: index) ]
 ]
 
 { #category : 'logging' }
 SoilSourcesManager >> writeMethodRemoved: aMethod from: aBehavior [
 
-	store add: (SoilMethodRemovedEntry new
-		 className: aBehavior instanceSide name;
-		 isMeta: aBehavior isMeta;
-		 selector: aMethod selector;
-		 lastSourcePointer: (self normalizePointer: aMethod sourcePointer);
-		 timestamp: self currentStamp;
-		 yourself)
+	| className isMeta selector |
+	className := aBehavior instanceSide originalName.
+	isMeta := aBehavior isMeta.
+	selector := aMethod selector.
+	store write: [ :model :transaction |
+		model
+			removeMethod: selector
+			isMeta: isMeta
+			fromClassNamed: className
+			in: transaction.
+		nil ]
 ]
 
 { #category : 'writing' }
 SoilSourcesManager >> writeSource: source of: aMethod withFooter: footer protocol: protocol timestamp: aTimestamp priorSourcePointer: priorSourcePointer [
+	"The method keeps its source as a property until the version is committed, as only then there is a pointer to it. If the commit fails it just keeps it"
 
-	| id |
+	aMethod propertyAt: #source put: source.
 	[
-		id := store add: (SoilMethodSourceEntry new
-			       className: aMethod methodClass instanceSide name;
-			       isMeta: aMethod methodClass isMeta;
-			       selector: aMethod selector;
-			       protocol: protocol;
-			       source: source asString;
-			       timestamp: aTimestamp;
-			       prior: (self normalizePointer: priorSourcePointer);
-			       yourself).
-		aMethod sourcePointer: (self pointerForId: id) ]
+		self
+			writeVersion: (self
+				 versionOf: source
+				 timestamp: aTimestamp
+				 protocol: protocol
+				 legacyPrior: priorSourcePointer)
+			of: aMethod.
+		"The copies of a trait method in the users of the trait take over its pointer, so it can not wait for the end of a batch"
+		aMethod methodClass isTrait ifTrue: [ store flush ] ]
 		on: Error
-		do: [ :error | "keep the source in the method, as NoSourcesManager does"
-			self logFailure: error.
-			aMethod propertyAt: #source put: source ]
+		do: [ :error | self logFailure: error ]
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> writeVersion: aVersion of: aMethod [
+
+	| className isMeta selector |
+	className := aMethod methodClass instanceSide originalName.
+	isMeta := aMethod methodClass isMeta.
+	selector := aMethod selector.
+	store
+		write: [ :model :transaction |
+			model
+				addVersion: aVersion
+				toMethod: selector
+				isMeta: isMeta
+				inClassNamed: className
+				in: transaction ]
+		whenCommitted: [ :index | self point: aMethod to: (self pointerForIndex: index) ]
 ]

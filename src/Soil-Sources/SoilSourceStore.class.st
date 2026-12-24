@@ -1,13 +1,14 @@
 "
-I am the facade over a Soil database that holds source entries (see SoilSourceRoot). I am not persisted myself.
+I am the facade over the Soil database that holds the code (see SoilCodeModel). I am not persisted myself.
 
-I assign ids to new entries and write them to Soil. Inside #batchDuring: entries pile up in pending and are committed in one transaction at the end; reads see pending entries meanwhile, so a method's source can be read back before the batch commits.
+A change is a block that gets the model and the transaction. It answers the SoilCodeVersion it added, or nil if it added none. A new version has its object id only once it is committed, so a second block gets the index of that id after the commit:
 
-	store := SoilSourceStore onPath: 'my.soil'.
-	store open.
-	id := store add: entry.
-	store entryAt: id.
-	store close.
+	store
+		write: [ :model :transaction | model addVersion: ... in: transaction ]
+		whenCommitted: [ :index | ... ].
+	(store versionAt: index) source.
+
+Between #beginBatch and #endBatch changes are collected, and written in one transaction at the end.
 "
 Class {
 	#name : 'SoilSourceStore',
@@ -15,7 +16,6 @@ Class {
 	#instVars : [
 		'path',
 		'soil',
-		'nextId',
 		'pending',
 		'batchDepth',
 		'mutex'
@@ -33,29 +33,18 @@ SoilSourceStore class >> onPath: aPathOrString [
 		  yourself
 ]
 
-{ #category : 'adding' }
-SoilSourceStore >> add: anEntry [
-	"Give anEntry the next id and store it. Answer the id"
+{ #category : 'writing' }
+SoilSourceStore >> batchDuring: aBlock [
+	"Write the changes made while aBlock runs in one transaction, when it ends"
 
-	^ mutex critical: [
-		  | id |
-		  id := nextId.
-		  nextId := nextId + 1.
-		  anEntry id: id.
-		  pending at: id put: anEntry.
-		  batchDepth = 0 ifTrue: [ self flush ].
-		  id ]
+	self beginBatch.
+	^ aBlock ensure: [ self endBatch ]
 ]
 
 { #category : 'writing' }
-SoilSourceStore >> batchDuring: aBlock [
-	"Commit the entries added while aBlock runs in one transaction, when it ends"
+SoilSourceStore >> beginBatch [
 
-	mutex critical: [ batchDepth := batchDepth + 1 ].
-	^ aBlock ensure: [
-		  mutex critical: [
-			  batchDepth := batchDepth - 1.
-			  batchDepth = 0 ifTrue: [ self flush ] ] ]
+	mutex critical: [ batchDepth := batchDepth + 1 ]
 ]
 
 { #category : 'opening' }
@@ -69,63 +58,41 @@ SoilSourceStore >> close [
 
 { #category : 'private' }
 SoilSourceStore >> createDatabase [
-	"The entries index is a skip list: the BTree of Soil fails when its root index page splits, past about 43000 integer keys"
 
-	| db tx entries |
+	| db tx model |
 	db := Soil path: path.
 	db initializeFilesystem.
 	tx := db newTransaction.
-	entries := (SoilIndexedDictionary newWithBackend: SoilSkipList)
-		           keySize: 8;
-		           maxLevel: 20;
-		           yourself.
-	tx makeRoot: entries.
-	tx root: (SoilSourceRoot new
-		 entries: entries;
-		 nextId: 1;
-		 formatVersion: 1;
-		 yourself).
+	model := SoilCodeModel new.
+	tx root: model.
+	model initializeIn: tx.
 	tx commit.
 	^ db
 ]
 
-{ #category : 'enumerating' }
-SoilSourceStore >> entriesDo: aBlock [
-	"Evaluate aBlock with every entry, oldest first"
+{ #category : 'writing' }
+SoilSourceStore >> endBatch [
 
-	self flush.
-	self readDo: [ :root | root entries do: [ :each | aBlock value: each theNonSoilProxy ] ]
-]
-
-{ #category : 'accessing' }
-SoilSourceStore >> entryAt: anId [
-
-	^ self entryAt: anId ifAbsent: [ nil ]
-]
-
-{ #category : 'accessing' }
-SoilSourceStore >> entryAt: anId ifAbsent: aBlock [
-
-	| entry |
-	mutex critical: [ pending at: anId ifPresent: [ :each | ^ each ] ].
-	entry := self readDo: [ :root | (root entries at: anId ifAbsent: [ nil ]) ifNotNil: [ :proxy | proxy theNonSoilProxy ] ].
-	^ entry ifNil: aBlock
+	mutex critical: [
+		batchDepth := batchDepth - 1.
+		batchDepth = 0 ifTrue: [ self flush ] ]
 ]
 
 { #category : 'writing' }
 SoilSourceStore >> flush [
-	"Commit the pending entries in one transaction"
+	"Write the pending changes in one transaction. If that fails none is written and none is kept.
+	The ids are taken before the commit, as the transaction forgets its objects, and get their index in it"
 
 	mutex critical: [
-		| tx root |
-		pending ifEmpty: [ ^ self ].
-		tx := soil newTransaction.
-		root := tx root.
-		pending keysAndValuesDo: [ :id :entry | root entries at: id put: entry ].
-		root nextId: nextId.
-		tx markDirty: root.
-		tx commit.
-		pending removeAll ]
+		| changes tx ids |
+		pending ifNotEmpty: [
+			changes := pending.
+			pending := OrderedCollection new.
+			tx := soil newTransaction.
+			[
+				ids := changes collect: [ :each | (each key value: tx root value: tx) ifNotNil: [ :version | tx objectIdOf: version ] ].
+				tx commit ] ifCurtailed: [ tx isAborted ifFalse: [ tx abort ] ].
+			changes with: ids do: [ :each :id | id ifNotNil: [ each value value: id index ] ] ] ]
 ]
 
 { #category : 'initialization' }
@@ -133,7 +100,7 @@ SoilSourceStore >> initialize [
 
 	super initialize.
 	mutex := Monitor new.
-	pending := OrderedDictionary new.
+	pending := OrderedCollection new.
 	batchDepth := 0
 ]
 
@@ -143,20 +110,13 @@ SoilSourceStore >> isOpen [
 	^ soil isNotNil and: [ soil isOpen ]
 ]
 
-{ #category : 'accessing' }
-SoilSourceStore >> nextId [
-
-	^ nextId
-]
-
 { #category : 'opening' }
 SoilSourceStore >> open [
 
 	self isOpen ifTrue: [ ^ self ].
 	soil := path exists
 		        ifTrue: [ (Soil path: path) open ]
-		        ifFalse: [ self createDatabase ].
-	nextId := self readDo: [ :root | root nextId ]
+		        ifFalse: [ self createDatabase ]
 ]
 
 { #category : 'accessing' }
@@ -181,24 +141,65 @@ SoilSourceStore >> printOn: aStream [
 		nextPut: $)
 ]
 
-{ #category : 'private' }
+{ #category : 'reading' }
 SoilSourceStore >> readDo: aBlock [
-	"Evaluate aBlock with the root of a read-only transaction. Answer what aBlock answers; it must not keep proxies, as the transaction ends here"
+	"Evaluate aBlock with a read-only transaction and answer its value, which must not hold proxies: the transaction ends here"
 
 	| tx |
 	tx := soil newReadOnlyTransaction.
-	^ [ aBlock value: tx root ] ensure: [ tx abort ]
+	^ [ aBlock value: tx ] ensure: [ tx abort ]
 ]
 
-{ #category : 'accessing' }
-SoilSourceStore >> size [
-	"Answer the number of entries"
+{ #category : 'reading' }
+SoilSourceStore >> readModelDo: aBlock [
 
-	^ nextId - 1
+	^ self readDo: [ :tx | aBlock value: tx root ]
 ]
 
 { #category : 'accessing' }
 SoilSourceStore >> soil [
 
 	^ soil
+]
+
+{ #category : 'reading' }
+SoilSourceStore >> versionAt: anIndex [
+	"Answer the SoilCodeVersion with that object index, or nil. To follow its prior use #versionsFrom:do:"
+
+	^ self readDo: [ :tx | self versionAt: anIndex in: tx ]
+]
+
+{ #category : 'private' }
+SoilSourceStore >> versionAt: anIndex in: aTransaction [
+
+	^ [ aTransaction objectWithId: (SoilObjectId segment: 1 index: anIndex) ]
+		  on: SoilIndexOutOfRange
+		  do: [ nil ]
+]
+
+{ #category : 'reading' }
+SoilSourceStore >> versionsFrom: anIndex do: aBlock [
+	"Evaluate aBlock with the version at anIndex and those before it, newest first"
+
+	self readDo: [ :tx |
+		| version |
+		version := self versionAt: anIndex in: tx.
+		[ version isNil ] whileFalse: [
+			aBlock value: version.
+			version := version prior theNonSoilProxy ] ]
+]
+
+{ #category : 'writing' }
+SoilSourceStore >> write: aChangeBlock [
+
+	self write: aChangeBlock whenCommitted: [ :index |  ]
+]
+
+{ #category : 'writing' }
+SoilSourceStore >> write: aChangeBlock whenCommitted: aBlock [
+	"aChangeBlock gets the model and the transaction and answers the version it added, or nil. aBlock gets the object index of that version after the commit"
+
+	mutex critical: [
+		pending add: aChangeBlock -> aBlock.
+		batchDepth = 0 ifTrue: [ self flush ] ]
 ]

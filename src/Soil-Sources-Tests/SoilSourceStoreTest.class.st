@@ -10,16 +10,24 @@ Class {
 }
 
 { #category : 'helpers' }
-SoilSourceStoreTest >> methodEntry: aString [
+SoilSourceStoreTest >> add: aString to: aSelector [
+	"Answer the index of the new version, nil if it is not committed yet"
 
-	^ SoilMethodSourceEntry new
-		  className: #Foo;
-		  isMeta: false;
-		  selector: #bar;
-		  protocol: #accessing;
-		  source: aString;
-		  timestamp: 'stamp';
-		  yourself
+	| result |
+	store
+		write: [ :model :transaction |
+			model
+				addVersion: (SoilCodeVersion new
+					 source: aString;
+					 protocol: #accessing;
+					 timestamp: 'stamp';
+					 yourself)
+				toMethod: aSelector
+				isMeta: false
+				inClassNamed: #Foo
+				in: transaction ]
+		whenCommitted: [ :index | result := index ].
+	^ result
 ]
 
 { #category : 'running' }
@@ -37,6 +45,12 @@ SoilSourceStoreTest >> setUp [
 	store := (SoilSourceStore onPath: path) open
 ]
 
+{ #category : 'helpers' }
+SoilSourceStoreTest >> sourcesFrom: anIndex [
+
+	^ Array streamContents: [ :stream | store versionsFrom: anIndex do: [ :version | stream nextPut: version source ] ]
+]
+
 { #category : 'running' }
 SoilSourceStoreTest >> tearDown [
 
@@ -46,63 +60,86 @@ SoilSourceStoreTest >> tearDown [
 ]
 
 { #category : 'tests' }
-SoilSourceStoreTest >> testAddAssignsIncreasingIds [
+SoilSourceStoreTest >> testBatchIsWrittenInOrderAtTheEnd [
 
-	| first second |
-	first := store add: (self methodEntry: 'bar ^ 1').
-	second := store add: (self methodEntry: 'bar ^ 2').
-	self assert: first equals: 1.
-	self assert: second equals: 2.
-	self assert: store size equals: 2
-]
-
-{ #category : 'tests' }
-SoilSourceStoreTest >> testBatchIsReadableBeforeCommit [
-
+	| index |
 	store batchDuring: [
-		| id |
-		id := store add: (self methodEntry: 'bar ^ 1').
-		self assert: (store entryAt: id) source equals: 'bar ^ 1' ].
+		self assert: (self add: 'bar ^ 1' to: #bar) isNil.
+		store
+			write: [ :model :transaction |
+				model
+					addVersion: (SoilCodeVersion new
+						 source: 'bar ^ 2';
+						 yourself)
+					toMethod: #bar
+					isMeta: false
+					inClassNamed: #Foo
+					in: transaction ]
+			whenCommitted: [ :committed | index := committed ].
+		self assert: index isNil ].
+	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 2' 'bar ^ 1' )
+]
+
+{ #category : 'tests' }
+SoilSourceStoreTest >> testFailedChangeLeavesStoreUsable [
+
+	self should: [ store write: [ :model :transaction | self error: 'broken' ] ] raise: Error.
+	self assert: (store versionAt: (self add: 'bar ^ 1' to: #bar)) source equals: 'bar ^ 1'
+]
+
+{ #category : 'tests' }
+SoilSourceStoreTest >> testMissingVersion [
+
+	self assert: (store versionAt: 4711) isNil
+]
+
+{ #category : 'tests' }
+SoilSourceStoreTest >> testModelHoldsCurrentState [
+
+	self add: 'bar ^ 1' to: #bar.
+	self add: 'bar ^ 2' to: #bar.
+	self add: 'baz ^ 3' to: #baz.
 	self reopen.
-	self assert: (store entryAt: 1) source equals: 'bar ^ 1'
+	store readModelDo: [ :model |
+		| class |
+		class := model classNamed: #Foo.
+		self assertCollection: (class methodsOfSide: false) keys hasSameElements: #( #bar #baz ).
+		self assertEmpty: (class methodsOfSide: true).
+		self assert: (model methodNamed: #bar isMeta: false inClassNamed: #Foo) version source equals: 'bar ^ 2'.
+		self assert: (model classNamed: #Unknown) isNil ]
 ]
 
 { #category : 'tests' }
-SoilSourceStoreTest >> testEntriesDo [
+SoilSourceStoreTest >> testPriorVersions [
 
-	| sources |
-	store add: (self methodEntry: 'bar ^ 1').
-	store add: (SoilClassCommentEntry new
-		 className: #Foo;
-		 comment: 'A comment';
-		 yourself).
-	sources := OrderedCollection new.
-	store entriesDo: [ :each | sources add: each string ].
-	self assert: sources asArray equals: #( 'bar ^ 1' 'A comment' )
-]
-
-{ #category : 'tests' }
-SoilSourceStoreTest >> testEntrySurvivesReopen [
-
-	| id entry |
-	id := store add: (self methodEntry: 'bar ^ 42').
+	| index |
+	self add: 'bar ^ 1' to: #bar.
+	self add: 'bar ^ 2' to: #bar.
 	self reopen.
-	entry := store entryAt: id.
-	self assert: entry source equals: 'bar ^ 42'.
-	self assert: entry selector equals: #bar.
-	self assert: entry id equals: id
+	index := self add: 'bar ^ 3' to: #bar.
+	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 3' 'bar ^ 2' 'bar ^ 1' )
 ]
 
 { #category : 'tests' }
-SoilSourceStoreTest >> testIdsContinueAfterReopen [
+SoilSourceStoreTest >> testVersionSurvivesReopen [
 
-	store add: (self methodEntry: 'bar ^ 1').
+	| index version |
+	index := self add: 'bar ^ 42' to: #bar.
 	self reopen.
-	self assert: (store add: (self methodEntry: 'bar ^ 2')) equals: 2
+	version := store versionAt: index.
+	self assert: version source equals: 'bar ^ 42'.
+	self assert: version timestamp equals: 'stamp'.
+	self assert: version protocol equals: #accessing
 ]
 
 { #category : 'tests' }
-SoilSourceStoreTest >> testMissingEntry [
+SoilSourceStoreTest >> testVersionsSurviveGarbageCollection [
 
-	self assert: (store entryAt: 4711) isNil
+	| index |
+	self add: 'bar ^ 1' to: #bar.
+	index := self add: 'bar ^ 2' to: #bar.
+	store soil garbageCollect.
+	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 2' 'bar ^ 1' ).
+	self reopen.
+	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 2' 'bar ^ 1' )
 ]
