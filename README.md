@@ -30,11 +30,14 @@ SoilSourcesManager uninstall.  "writes the Soil sources back to .changes, restor
 The database holds the current state of the code as objects:
 
 ```
-SoilCodeModel (root)   classes: name -> SoilCodeClass
-SoilCodeClass          name, definition, comment -> version, methods of both sides by selector
-SoilCodeMethod         selector, protocol, version
+SoilCodeModel (root)   classes: name -> SoilCodeClass, packages: name -> SoilCodePackage
+SoilCodePackage        name
+SoilCodeClass          name, definition, package, tag, comment -> version, methods of both sides by selector
+SoilCodeMethod         selector, protocol, version, extensionPackage
 SoilCodeVersion        source, timestamp, protocol, prior, legacyPrior
 ```
+
+It is kept up to date by what `SourcesManager` is told, and by code change announcements for packages and protocols.
 
 It is not a log. What happened in which order is recorded by Epicea, which for now keeps its own files.
 
@@ -45,23 +48,35 @@ A `CompiledMethod` keeps a 5-byte `sourcePointer`. For a source in Soil it has b
 Pointers without that bit still point into `.sources`/`.changes`, and go to the `FilesSourcesManager` that was current at install. So old and new sources live side by side.
 
 - `prior` links a version to the one before it. It also keeps old versions reachable: the garbage collection of Soil removes what the root does not reach, and does not know about pointers in an image. The versions of a removed method or class do become garbage, and an older image that still has the method loses its source if the database is collected.
-- Soil assigns object ids in the commit. In a batch (`deferFlushDuring:`, used by Monticello loads) a method keeps its source as the property `#source` until then. Trait methods and class comments are committed at once.
+
+### Writes are delayed
+
+Epicea logs every change, so the database can be written later. A change waits up to 30 seconds (`SoilSourcesManager class>>defaultWindow`), and all changes of that time are written in one transaction by `SoilCodeWriter`, a Soil resident. It flushes Epicea first, so the log is on disk before the database.
+
+- Soil assigns object ids in the commit. A waiting version has a provisional index (bit 38 set), so its timestamp and protocol can be read. The method also keeps its source as the property `#source`.
+- Changes are written at once if Epicea is disabled, or with `SoilSourcesManager current store window: nil`. Trait methods are always written at once, together with all that is waiting, as their copies in the users take over the pointer.
+- Saving the image, quitting, asking for the versions of a method and the end of a Monticello load write what is waiting.
+- A change that can not be written keeps waiting and is tried again. It is also kept in a saved image.
 
 ## Measured (Pharo 15 on an M-series Mac, 160k methods)
 
+| | files | Soil, at once | Soil, delayed | later write |
+|---|---|---|---|---|
+| compile 1000 methods in classes of 25 to 50 | 249 ms | 750 ms | 120 ms | 109 ms |
+| add 50 methods to a class of 1000 | 15 ms | 1900 ms | 10 ms | 45 ms |
+
 | | files | Soil |
 |---|---|---|
-| 20k random sources | 257 ms | 282 ms |
+| 20k random sources | 268 ms | 279 ms |
 | 5k timestamps | 1158 ms | 70 ms |
-| compile 1000 methods | 260 ms | 730 ms |
-| compile 1000 methods in a batch | 170 ms | 245 ms |
-| size | 53 MB | 129 MB |
+| size | 53 MB | 131 MB |
 
 `importAll` takes about 55 s.
 
 ## Known issues
 
-- Adding a method to a very large class is slow (12 ms at 500 methods, 38 ms at 1000): serializing a cluster takes quadratic time in the number of its references (`SoilNewClusterVersion>>referenceTo:for:`).
-- The index of classes uses `SoilSkipList`, as `garbageCollect` fails on a database with a `SoilBTree` index (`SoilBTree` has no `acceptSoil:`).
-- The model is updated by what `SourcesManager` is told. Moving a method to another protocol without compiling it, and packages, are not recorded.
+- Writing a very large class is slow (12 ms at 500 methods, 38 ms at 1000): serializing a cluster takes quadratic time in the number of its references (`SoilNewClusterVersion>>referenceTo:for:`).
+- The indexes of classes and packages use `SoilSkipList`, as `garbageCollect` fails on a database with a `SoilBTree` index (`SoilBTree` has no `acceptSoil:`).
+- The database can be ahead of the image: changes are written although the image is then not saved.
+- Epicea does not log Metacello loads by default (`EpMonitor shouldLogMetacelloLoading`).
 - `FilesSourcesManager` still starts as the fallback, and creates empty `.sources`/`.changes` files if they are missing.

@@ -22,6 +22,13 @@ Class {
 	#tag : 'Core'
 }
 
+{ #category : 'accessing' }
+SoilSourcesManager class >> defaultWindow [
+	"How long a change may wait to be written, see SoilSourceStore>>#window:"
+
+	^ 30 seconds
+]
+
 { #category : 'installation' }
 SoilSourcesManager class >> install [
 	"Make a Soil sources manager current. The current manager stays as fallback for the sources that are not in Soil"
@@ -34,13 +41,16 @@ SoilSourcesManager class >> installOnPath: aPathOrNil [
 	"Make a Soil sources manager on the database at aPathOrNil current (nil means next to the image). The current manager stays as fallback for the sources that are not in Soil"
 
 	| manager |
-	(self current isKindOf: self) ifTrue: [ ^ self current ].
+	self isInstalled ifTrue: [ ^ self current ].
 	manager := self new
 		           fallback: self current;
 		           databasePath: aPathOrNil;
 		           openStore;
 		           yourself.
+	manager store window: self defaultWindow.
 	self current: manager.
+	manager subscribe.
+	SessionManager default registerUserClassNamed: self name.
 	^ manager
 ]
 
@@ -57,13 +67,33 @@ SoilSourcesManager class >> pointerTag [
 	^ 1 << 39
 ]
 
+{ #category : 'system startup' }
+SoilSourcesManager class >> shutDown: isImageClosing [
+	"I am registered in addition to SourcesManager, which only acts when the image closes: an image must not be saved with changes waiting"
+
+	self isInstalled ifFalse: [ ^ self ].
+	self current
+		followImageName;
+		ensureFlushing
+]
+
+{ #category : 'system startup' }
+SoilSourcesManager class >> startUp: isImageStarting [
+	"Nothing to do, SourcesManager starts the current manager"
+
+	
+]
+
 { #category : 'installation' }
 SoilSourcesManager class >> uninstall [
 	"Write the sources held in Soil back through the fallback manager and make it current again. The database is kept"
 
 	| manager |
+	self isInstalled ifFalse: [ ^ self ].
 	manager := self current.
-	(manager isKindOf: self) ifFalse: [ ^ self ].
+	manager unsubscribe.
+	SessionManager default unregisterClassNamed: self name.
+	manager store window: nil.
 	manager writeBackToFallback.
 	self current: manager fallback.
 	manager closeStore
@@ -81,11 +111,29 @@ SoilSourcesManager >> allMethodsDo: aBlock [
 	SystemNavigation default allBehaviorsDo: [ :behavior | behavior methodsDo: aBlock ]
 ]
 
+{ #category : 'private' }
+SoilSourcesManager >> changeMethod: aMethod using: aBlock [
+	"aBlock gets the SoilCodeMethod and the model"
+
+	| className isMeta selector |
+	className := aMethod methodClass instanceSide originalName.
+	isMeta := aMethod methodClass isMeta.
+	selector := aMethod selector.
+	self writeChange: [ :model :transaction |
+		model
+			changeMethod: selector
+			isMeta: isMeta
+			inClassNamed: className
+			in: transaction
+			using: [ :codeMethod | aBlock value: codeMethod value: model ] ]
+]
+
 { #category : 'versions' }
 SoilSourcesManager >> changeRecordsFor: aMethod [
 	"Answer the versions of aMethod, newest first, as the version browser wants them: the ones in Soil, then the ones the fallback finds in its files"
 
 	| records pointer className isMeta |
+	self ensureFlushing.
 	pointer := aMethod sourcePointer.
 	className := aMethod methodClass instanceSide name.
 	isMeta := aMethod methodClass isMeta.
@@ -105,10 +153,22 @@ SoilSourcesManager >> changeRecordsFor: aMethod [
 	^ records
 ]
 
+{ #category : 'announcements' }
+SoilSourcesManager >> classAdded: anAnnouncement [
+
+	self writePackageOf: anAnnouncement classAdded
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> classRepackaged: anAnnouncement [
+
+	self writePackageOf: anAnnouncement classRepackaged
+]
+
 { #category : 'system startup' }
 SoilSourcesManager >> closeStore [
 
-	store ifNotNil: [ store close ]
+	store ifNotNil: [ self logFailuresOf: [ store close ] ]
 ]
 
 { #category : 'accessing' }
@@ -154,7 +214,7 @@ SoilSourcesManager >> deferFlushDuring: aBlock [
 { #category : 'writing' }
 SoilSourcesManager >> ensureFlushing [
 
-	store flush
+	self logFailuresOf: [ store flush ]
 ]
 
 { #category : 'accessing' }
@@ -170,25 +230,36 @@ SoilSourcesManager >> fallback: aSourcesManager [
 ]
 
 { #category : 'copying' }
+SoilSourcesManager >> followImageName [
+	"Go on with the copy of the database after a save as"
+
+	self databasePath = store path ifTrue: [ ^ self ].
+	self
+		closeStore;
+		openStore
+]
+
+{ #category : 'copying' }
 SoilSourcesManager >> imageMovedWithNewName: newNameWithoutSuffix [
-	"Save as: copy the database next to the new image, as the fallback copies the changes file"
+	"Copy the database next to the new image, as the fallback copies the changes file. This is sent for a save as and for a backup, before the image has its new name. After a backup the old image goes on, so changing to the copy is left to #followImageName"
 
 	| newPath |
 	fallback imageMovedWithNewName: newNameWithoutSuffix.
 	databasePath ifNotNil: [ ^ self ].
-	newPath := self defaultDatabasePathFor: newNameWithoutSuffix , '.image'.
+	newPath := self defaultDatabasePathFor: (Smalltalk fullNameForImageNamed: newNameWithoutSuffix).
 	newPath = store path ifTrue: [ ^ self ].
 	self closeStore.
-	newPath ensureDeleteAll.
-	store path copyAllTo: newPath.
-	self openStore
+	[
+		newPath ensureDeleteAll.
+		store path copyAllTo: newPath ] ensure: [ store open ]
 ]
 
 { #category : 'import' }
 SoilSourcesManager >> importAll [
-	"Copy into Soil the classes, and the sources of all methods and class comments that are still in the files of the fallback, and point to the copies. The history from before stays reachable as long as the files are there"
+	"Copy into Soil the packages and classes, and the sources of all methods and class comments that are still in the files of the fallback, and point to the copies. The history from before stays reachable as long as the files are there"
 
 	self
+		importPackages;
 		importClasses;
 		importMethods;
 		importTraitCopies
@@ -197,9 +268,9 @@ SoilSourcesManager >> importAll [
 { #category : 'import' }
 SoilSourcesManager >> importClasses [
 
-	self inBatchesOver: Smalltalk allClassesAndTraits do: [ :class |
+	self inBatchesOver: self class environment allClassesAndTraits do: [ :class |
 		| pointer |
-		self writeClassCreation: class.
+		self writePackageOf: class.
 		pointer := class commentSourcePointer.
 		(self isLegacyPointer: pointer) ifTrue: [
 			(fallback sourceCodeAt: pointer) ifNotNil: [ :comment |
@@ -224,13 +295,23 @@ SoilSourcesManager >> importMethod: aMethod [
 				 timestamp: (fallback timeStampAt: pointer)
 				 protocol: aMethod protocolName
 				 legacyPrior: pointer)
-			of: aMethod ]
+			of: aMethod.
+		aMethod isExtension ifTrue: [ self writePackageOfMethod: aMethod ] ]
 ]
 
 { #category : 'import' }
 SoilSourcesManager >> importMethods [
 
 	self inBatchesOver: (self legacyMethodsSelect: [ :method | method isFromTrait not ]) do: [ :method | self importMethod: method ]
+]
+
+{ #category : 'import' }
+SoilSourcesManager >> importPackages [
+
+	self inBatchesOver: PackageOrganizer default packages do: [ :package |
+		| name |
+		name := package name.
+		self writeChange: [ :model :transaction | model ensurePackageNamed: name ] ]
 ]
 
 { #category : 'import' }
@@ -299,19 +380,90 @@ SoilSourcesManager >> logFailure: anError [
 	Transcript newLineShow: 'SoilSourcesManager: ' , anError description
 ]
 
+{ #category : 'private' }
+SoilSourcesManager >> logFailuresOf: aBlock [
+	"The change is not lost: the store keeps it and tries again"
+
+	^ aBlock
+		  on: Error
+		  do: [ :error | self logFailure: error ]
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> methodAdded: anAnnouncement [
+
+	anAnnouncement methodAffected isExtension ifTrue: [ self writePackageOfMethod: anAnnouncement methodAffected ]
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> methodRecategorized: anAnnouncement [
+
+	| method protocol |
+	method := anAnnouncement methodAffected.
+	method isFromTrait ifTrue: [ ^ self ].
+	protocol := method protocolName.
+	self changeMethod: method using: [ :codeMethod :model | codeMethod protocol: protocol ]
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> methodRepackaged: anAnnouncement [
+
+	self writePackageOfMethod: anAnnouncement methodAffected
+]
+
 { #category : 'system startup' }
 SoilSourcesManager >> openStore [
 
-	store := SoilSourceStore onPath: self databasePath.
+	store := store ifNil: [ SoilSourceStore new ].
+	store path: self databasePath.
 	store open
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> packageAdded: anAnnouncement [
+
+	| name |
+	name := anAnnouncement package name.
+	self writeChange: [ :model :transaction | model ensurePackageNamed: name ]
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> packageRemoved: anAnnouncement [
+
+	| name |
+	name := anAnnouncement package name.
+	self writeChange: [ :model :transaction | model removePackageNamed: name ]
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> packageRenamed: anAnnouncement [
+
+	| oldName newName |
+	oldName := anAnnouncement oldName.
+	newName := anAnnouncement newName.
+	self writeChange: [ :model :transaction | model renamePackageNamed: oldName to: newName in: transaction ].
+	anAnnouncement package definedClasses do: [ :class | self writeClassCreation: class ]
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> packageTagRenamed: anAnnouncement [
+
+	anAnnouncement tag classes do: [ :class | self writePackageOf: class ]
 ]
 
 { #category : 'private - pointers' }
 SoilSourcesManager >> point: aMethod to: aSourcePointer [
-	"A method doing an FFI call is replaced by a generated one when it first runs, and put back when the image starts. So the original has to get the pointer, too"
+	"A method doing an FFI call is replaced by a generated one when it first runs, and put back when the image starts. So the original has to get the pointer, too.
+	While the pointer is provisional the method keeps its source as a property. It is removed last, so there is no moment without a source"
 
-	aMethod sourcePointer: aSourcePointer.
-	aMethod propertyAt: #ffiNonCompiledMethod ifPresent: [ :original | original sourcePointer: aSourcePointer ]
+	| isFinal |
+	isFinal := (self isSoilPointer: aSourcePointer) not or: [ (store isProvisional: (self indexFromPointer: aSourcePointer)) not ].
+	{
+		aMethod.
+		(aMethod propertyAt: #ffiNonCompiledMethod) } do: [ :method |
+			method ifNotNil: [
+				method setSourcePointer: aSourcePointer.
+				isFinal ifTrue: [ method removeProperty: #source ] ] ]
 ]
 
 { #category : 'private - pointers' }
@@ -366,7 +518,8 @@ SoilSourcesManager >> startUp [
 	"The image was started: the Soil instance saved in it is stale, so open the database again"
 
 	fallback startUp.
-	self openStore
+	store path: self databasePath.
+	store reopen
 ]
 
 { #category : 'accessing' }
@@ -375,11 +528,33 @@ SoilSourcesManager >> store [
 	^ store
 ]
 
+{ #category : 'announcements' }
+SoilSourcesManager >> subscribe [
+	"SourcesManager is not told about packages, and not when a method moves to another protocol"
+
+	self class codeChangeAnnouncer weak
+		when: ClassAdded send: #classAdded: to: self;
+		when: ClassRepackaged send: #classRepackaged: to: self;
+		when: MethodAdded send: #methodAdded: to: self;
+		when: MethodRepackaged send: #methodRepackaged: to: self;
+		when: MethodRecategorized send: #methodRecategorized: to: self;
+		when: PackageAdded send: #packageAdded: to: self;
+		when: PackageRemoved send: #packageRemoved: to: self;
+		when: PackageRenamed send: #packageRenamed: to: self;
+		when: PackageTagRenamed send: #packageTagRenamed: to: self
+]
+
 { #category : 'accessing' }
 SoilSourcesManager >> timeStampAt: aSourcePointer [
 
 	(self isSoilPointer: aSourcePointer) ifFalse: [ ^ fallback timeStampAt: aSourcePointer ].
 	^ (self versionAt: aSourcePointer) ifNil: [ '' ] ifNotNil: [ :version | version timestamp ifNil: [ '' ] ]
+]
+
+{ #category : 'announcements' }
+SoilSourcesManager >> unsubscribe [
+
+	self class codeChangeAnnouncer unsubscribe: self
 ]
 
 { #category : 'accessing' }
@@ -444,15 +619,19 @@ SoilSourcesManager >> writeBackToFallback [
 			(self isSoilPointer: class commentSourcePointer) ifTrue: [ self writeBackCommentOf: class ] ] ]
 ]
 
+{ #category : 'private' }
+SoilSourcesManager >> writeChange: aBlock [
+
+	self logFailuresOf: [ store write: aBlock ]
+]
+
 { #category : 'logging' }
 SoilSourcesManager >> writeClassCreation: aClass [
 
 	| className definition |
 	className := aClass instanceSide originalName.
 	definition := aClass instanceSide definitionString.
-	store write: [ :model :transaction |
-		model defineClassNamed: className as: definition in: transaction.
-		nil ]
+	self writeChange: [ :model :transaction | model defineClassNamed: className as: definition in: transaction ]
 ]
 
 { #category : 'logging' }
@@ -461,9 +640,7 @@ SoilSourcesManager >> writeClassRemoved: aClass [
 
 	| className |
 	className := aClass instanceSide originalName.
-	store write: [ :model :transaction |
-		model removeClassNamed: className.
-		nil ]
+	self writeChange: [ :model :transaction | model removeClassNamed: className ]
 ]
 
 { #category : 'logging' }
@@ -472,25 +649,23 @@ SoilSourcesManager >> writeClassRenamed: aClass oldName: aString [
 	| newName definition |
 	newName := aClass instanceSide name.
 	definition := aClass instanceSide definitionString.
-	store write: [ :model :transaction |
+	self writeChange: [ :model :transaction |
 		model
 			renameClassNamed: aString to: newName in: transaction;
-			defineClassNamed: newName as: definition in: transaction.
-		nil ]
+			defineClassNamed: newName as: definition in: transaction ]
 ]
 
 { #category : 'writing' }
 SoilSourcesManager >> writeComment: aString stamp: aStamp of: aClass [
-	"A class has no place to keep a comment that is not written yet, so this does not wait for the end of a batch"
 
-	self
-		writeCommentVersion: (self
-			 versionOf: aString
-			 timestamp: aStamp
-			 protocol: nil
-			 legacyPrior: aClass commentSourcePointer)
-		of: aClass.
-	store flush
+	self logFailuresOf: [
+		self
+			writeCommentVersion: (self
+				 versionOf: aString
+				 timestamp: aStamp
+				 protocol: nil
+				 legacyPrior: aClass commentSourcePointer)
+			of: aClass ]
 ]
 
 { #category : 'private' }
@@ -500,7 +675,8 @@ SoilSourcesManager >> writeCommentVersion: aVersion of: aClass [
 	className := aClass instanceSide originalName.
 	store
 		write: [ :model :transaction | model addCommentVersion: aVersion toClassNamed: className in: transaction ]
-		whenCommitted: [ :index | aClass commentSourcePointer: (self pointerForIndex: index) ]
+		version: aVersion
+		pointing: [ :index | aClass commentSourcePointer: (self pointerForIndex: index) ]
 ]
 
 { #category : 'logging' }
@@ -510,21 +686,47 @@ SoilSourcesManager >> writeMethodRemoved: aMethod from: aBehavior [
 	className := aBehavior instanceSide originalName.
 	isMeta := aBehavior isMeta.
 	selector := aMethod selector.
-	store write: [ :model :transaction |
+	self writeChange: [ :model :transaction |
 		model
 			removeMethod: selector
 			isMeta: isMeta
 			fromClassNamed: className
-			in: transaction.
-		nil ]
+			in: transaction ]
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> writePackageOf: aClass [
+	"The definition string names the package, too. At #writeClassCreation: a new class is not in its package yet"
+
+	| className packageName tagName |
+	self writeClassCreation: aClass.
+	className := aClass instanceSide originalName.
+	packageName := (aClass instanceSide package ifNil: [ ^ self ]) name.
+	tagName := aClass instanceSide packageTag name.
+	self writeChange: [ :model :transaction |
+		model
+			putClassNamed: className
+			inPackageNamed: packageName
+			tag: tagName
+			in: transaction ]
+]
+
+{ #category : 'private' }
+SoilSourcesManager >> writePackageOfMethod: aMethod [
+
+	| packageName |
+	aMethod isFromTrait ifTrue: [ ^ self ].
+	packageName := aMethod isExtension ifTrue: [ aMethod package name ].
+	self
+		changeMethod: aMethod
+		using: [ :codeMethod :model | codeMethod extensionPackage: (packageName ifNotNil: [ model ensurePackageNamed: packageName ]) ]
 ]
 
 { #category : 'writing' }
 SoilSourcesManager >> writeSource: source of: aMethod withFooter: footer protocol: protocol timestamp: aTimestamp priorSourcePointer: priorSourcePointer [
-	"The method keeps its source as a property until the version is committed, as only then there is a pointer to it. If the commit fails it just keeps it"
 
 	aMethod propertyAt: #source put: source.
-	[
+	self logFailuresOf: [
 		self
 			writeVersion: (self
 				 versionOf: source
@@ -532,10 +734,8 @@ SoilSourcesManager >> writeSource: source of: aMethod withFooter: footer protoco
 				 protocol: protocol
 				 legacyPrior: priorSourcePointer)
 			of: aMethod.
-		"The copies of a trait method in the users of the trait take over its pointer, so it can not wait for the end of a batch"
+		"The copies of a trait method in the users of the trait take over its pointer, so it has to be final"
 		aMethod methodClass isTrait ifTrue: [ store flush ] ]
-		on: Error
-		do: [ :error | self logFailure: error ]
 ]
 
 { #category : 'private' }
@@ -553,5 +753,6 @@ SoilSourcesManager >> writeVersion: aVersion of: aMethod [
 				isMeta: isMeta
 				inClassNamed: className
 				in: transaction ]
-		whenCommitted: [ :index | self point: aMethod to: (self pointerForIndex: index) ]
+		version: aVersion
+		pointing: [ :index | self point: aMethod to: (self pointerForIndex: index) ]
 ]

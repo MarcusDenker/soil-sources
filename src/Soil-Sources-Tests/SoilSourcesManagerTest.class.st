@@ -14,9 +14,27 @@ Class {
 }
 
 { #category : 'helpers' }
+SoilSourcesManagerTest >> assertClass: aClassName isIn: aPackageName tag: aTagName [
+
+	manager store readModelDo: [ :model |
+		| class |
+		class := model classNamed: aClassName.
+		self assert: class package name equals: aPackageName.
+		self assert: class tag equals: aTagName.
+		self assert: (class definition includesSubstring: aPackageName) ]
+]
+
+{ #category : 'helpers' }
 SoilSourcesManagerTest >> assertModelHas: aClassName [
 
 	manager store readModelDo: [ :model | self assert: ((model classNamed: aClassName) definition includesSubstring: aClassName) ]
+]
+
+{ #category : 'helpers' }
+SoilSourcesManagerTest >> codeMethod: aSelector do: aBlock [
+
+	manager store readModelDo: [ :model |
+		aBlock value: (model methodNamed: aSelector isMeta: false inClassNamed: #SoilSourcesTestTarget) ]
 ]
 
 { #category : 'helpers' }
@@ -130,12 +148,64 @@ SoilSourcesManagerTest >> testCompiledMethodGoesToSoil [
 ]
 
 { #category : 'tests' }
+SoilSourcesManagerTest >> testDelayedClassComment [
+
+	| pointer |
+	EpMonitor current isEnabled ifFalse: [ ^ self skip ].
+	pointer := SoilSourcesTestTarget commentSourcePointer.
+	manager store window: 1 hour.
+	[
+		self whileCurrentDo: [
+			SoilSourcesTestTarget comment: 'A new comment' stamp: 'a stamp'.
+			self assert: manager store hasPendingChanges.
+			self assert: SoilSourcesTestTarget comment equals: 'A new comment'.
+			manager ensureFlushing.
+			self assert: SoilSourcesTestTarget comment equals: 'A new comment'.
+			self assert: SoilSourcesTestTarget commentStamp equals: 'a stamp' ] ] ensure: [
+		SoilSourcesTestTarget commentSourcePointer: pointer ]
+]
+
+{ #category : 'tests' }
+SoilSourcesManagerTest >> testDelayedWrite [
+
+	| method |
+	EpMonitor current isEnabled ifFalse: [ ^ self skip ].
+	manager store window: 1 hour.
+	method := self compile: 'answer ^ 42'.
+	self assert: manager store hasPendingChanges.
+	self whileCurrentDo: [
+		self assert: method sourceCode equals: 'answer ^ 42'.
+		self deny: method timeStamp isEmpty.
+		"asking for the versions writes what is waiting"
+		self assert: (manager changeRecordsFor: method) size equals: 1 ].
+	self deny: manager store hasPendingChanges.
+	self deny: (method hasProperty: #source).
+	self assert: (manager sourceCodeAt: method sourcePointer) equals: 'answer ^ 42'
+]
+
+{ #category : 'tests' }
+SoilSourcesManagerTest >> testExtensionMethod [
+
+	[
+		self whileCurrentDo: [ SoilSourcesTestTarget compile: 'answer ^ 42' classified: '*TemporaryExtensions' ].
+		self codeMethod: #answer do: [ :method | self assert: method extensionPackage name equals: #TemporaryExtensions ].
+		self whileCurrentDo: [ SoilSourcesTestTarget classify: #answer under: 'test' ].
+		self codeMethod: #answer do: [ :method | self assert: method extensionPackage isNil ] ] ensure: [
+		PackageOrganizer default packages
+			select: [ :each | each name = 'TemporaryExtensions' ]
+			thenDo: [ :each | each removeFromSystem ] ]
+]
+
+{ #category : 'tests' }
 SoilSourcesManagerTest >> testFailedWriteKeepsSourceInMethod [
 
 	| method |
 	manager closeStore.
 	[ method := self compile: 'answer ^ 42' ] ensure: [ manager openStore ].
-	self assert: method sourceCode equals: 'answer ^ 42'
+	self assert: method sourceCode equals: 'answer ^ 42'.
+	manager ensureFlushing.
+	self deny: (method hasProperty: #source).
+	self assert: (manager sourceCodeAt: method sourcePointer) equals: 'answer ^ 42'
 ]
 
 { #category : 'tests' }
@@ -170,12 +240,44 @@ SoilSourcesManagerTest >> testMethodRemoval [
 ]
 
 { #category : 'tests' }
+SoilSourcesManagerTest >> testPackageLifeCycle [
+
+	| class package |
+	[
+		self whileCurrentDo: [
+			class := ((Object << #SoilSourcesTemporaryClass)
+				          tag: 'Some';
+				          package: 'Soil-Sources-Temporary') install.
+			package := class package.
+			self assertClass: #SoilSourcesTemporaryClass isIn: 'Soil-Sources-Temporary' tag: 'Some'.
+			package renameTo: 'Soil-Sources-Temporary2'.
+			self assertClass: #SoilSourcesTemporaryClass isIn: 'Soil-Sources-Temporary2' tag: 'Some'.
+			manager store readModelDo: [ :model | self assert: (model packageNamed: 'Soil-Sources-Temporary') isNil ].
+			(package tagNamed: 'Some') renameTo: 'Other'.
+			self assertClass: #SoilSourcesTemporaryClass isIn: 'Soil-Sources-Temporary2' tag: 'Other'.
+			package removeFromSystem.
+			self denyModelHas: #SoilSourcesTemporaryClass.
+			manager store readModelDo: [ :model | self assert: (model packageNamed: 'Soil-Sources-Temporary2') isNil ] ] ] ensure: [
+			PackageOrganizer default packages
+				select: [ :each | each name beginsWith: 'Soil-Sources-Temporary' ]
+				thenDo: [ :each | each removeFromSystem ] ]
+]
+
+{ #category : 'tests' }
 SoilSourcesManagerTest >> testPointersAreTagged [
 
 	self deny: (manager isSoilPointer: (Object >> #printString) sourcePointer).
 	self assert: (manager isSoilPointer: (manager pointerForIndex: 1)).
 	self assert: (manager indexFromPointer: (manager pointerForIndex: 17)) equals: 17.
 	self assert: (manager pointerForIndex: 1) < (1 << (CompiledMethod trailerSize * 8))
+]
+
+{ #category : 'tests' }
+SoilSourcesManagerTest >> testProtocolChange [
+
+	self compile: 'answer ^ 42'.
+	self whileCurrentDo: [ SoilSourcesTestTarget classify: #answer under: 'other' ].
+	self codeMethod: #answer do: [ :method | self assert: method protocol equals: 'other' ]
 ]
 
 { #category : 'tests' }
@@ -226,5 +328,8 @@ SoilSourcesManagerTest >> testVersionsContinueInFiles [
 SoilSourcesManagerTest >> whileCurrentDo: aBlock [
 
 	SourcesManager current: manager.
-	^ aBlock ensure: [ SourcesManager current: previous ]
+	manager subscribe.
+	^ aBlock ensure: [
+		  manager unsubscribe.
+		  SourcesManager current: previous ]
 ]

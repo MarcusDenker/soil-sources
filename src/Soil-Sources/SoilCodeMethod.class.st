@@ -1,5 +1,5 @@
 "
-I describe a method. version is the current SoilCodeVersion of its source.
+I describe a method. version is the current SoilCodeVersion of its source. extensionPackage is the SoilCodePackage of an extension method, and nil for a method in the package of its class.
 
 I am a cluster root of my own, so compiling a method again writes me and the new version, and not the whole class.
 "
@@ -9,12 +9,25 @@ Class {
 	#instVars : [
 		'selector',
 		'protocol',
-		'version'
+		'version',
+		'extensionPackage'
 	],
 	#category : 'Soil-Sources-Model',
 	#package : 'Soil-Sources',
 	#tag : 'Model'
 }
+
+{ #category : 'accessing' }
+SoilCodeMethod >> extensionPackage [
+
+	^ extensionPackage
+]
+
+{ #category : 'accessing' }
+SoilCodeMethod >> extensionPackage: anObject [
+
+	extensionPackage := anObject
+]
 
 { #category : 'accessing' }
 SoilCodeMethod >> protocol [

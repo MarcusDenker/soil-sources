@@ -11,22 +11,10 @@ Class {
 
 { #category : 'helpers' }
 SoilSourceStoreTest >> add: aString to: aSelector [
-	"Answer the index of the new version, nil if it is not committed yet"
+	"Answer the index of the new version, a provisional one if it is still waiting"
 
 	| result |
-	store
-		write: [ :model :transaction |
-			model
-				addVersion: (SoilCodeVersion new
-					 source: aString;
-					 protocol: #accessing;
-					 timestamp: 'stamp';
-					 yourself)
-				toMethod: aSelector
-				isMeta: false
-				inClassNamed: #Foo
-				in: transaction ]
-		whenCommitted: [ :index | result := index ].
+	self write: aString to: aSelector pointing: [ :index | result := index ].
 	^ result
 ]
 
@@ -64,27 +52,46 @@ SoilSourceStoreTest >> testBatchIsWrittenInOrderAtTheEnd [
 
 	| index |
 	store batchDuring: [
-		self assert: (self add: 'bar ^ 1' to: #bar) isNil.
-		store
-			write: [ :model :transaction |
-				model
-					addVersion: (SoilCodeVersion new
-						 source: 'bar ^ 2';
-						 yourself)
-					toMethod: #bar
-					isMeta: false
-					inClassNamed: #Foo
-					in: transaction ]
-			whenCommitted: [ :committed | index := committed ].
-		self assert: index isNil ].
+		self add: 'bar ^ 1' to: #bar.
+		self write: 'bar ^ 2' to: #bar pointing: [ :new | index := new ].
+		self assert: (store isProvisional: index).
+		self assert: (store versionAt: index) source equals: 'bar ^ 2' ].
+	self deny: (store isProvisional: index).
 	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 2' 'bar ^ 1' )
 ]
 
 { #category : 'tests' }
-SoilSourceStoreTest >> testFailedChangeLeavesStoreUsable [
+SoilSourceStoreTest >> testCloseWritesWaitingChanges [
 
-	self should: [ store write: [ :model :transaction | self error: 'broken' ] ] raise: Error.
-	self assert: (store versionAt: (self add: 'bar ^ 1' to: #bar)) source equals: 'bar ^ 1'
+	| index |
+	self useEpicea.
+	store window: 1 hour.
+	self write: 'bar ^ 1' to: #bar pointing: [ :new | index := new ].
+	self assert: (store isProvisional: index).
+	self reopen.
+	self assert: (store versionAt: index) source equals: 'bar ^ 1'
+]
+
+{ #category : 'tests' }
+SoilSourceStoreTest >> testFailedChangeIsTriedAgain [
+
+	| works index |
+	works := false.
+	self
+		should: [
+			store write: [ :model :transaction |
+				works ifFalse: [ self error: 'broken' ].
+				model ensurePackageNamed: 'Late' ] ]
+		raise: Error.
+	self should: [ self write: 'bar ^ 1' to: #bar pointing: [ :new | index := new ] ] raise: Error.
+	"the other change was written"
+	self deny: (store isProvisional: index).
+	self assert: (store versionAt: index) source equals: 'bar ^ 1'.
+	self assert: store hasPendingChanges.
+	works := true.
+	store flush.
+	self deny: store hasPendingChanges.
+	store readModelDo: [ :model | self assert: (model packageNamed: 'Late') name equals: 'Late' ]
 ]
 
 { #category : 'tests' }
@@ -121,6 +128,22 @@ SoilSourceStoreTest >> testPriorVersions [
 ]
 
 { #category : 'tests' }
+SoilSourceStoreTest >> testReopenKeepsWaitingChanges [
+	"An image saved while the database could not be written"
+
+	| index |
+	self useEpicea.
+	store window: 1 hour.
+	self write: 'bar ^ 1' to: #bar pointing: [ :new | index := new ].
+	store soil close.
+	store reopen.
+	self assert: (store versionAt: index) source equals: 'bar ^ 1'.
+	store flush.
+	self deny: (store isProvisional: index).
+	self assert: (store versionAt: index) source equals: 'bar ^ 1'
+]
+
+{ #category : 'tests' }
 SoilSourceStoreTest >> testVersionSurvivesReopen [
 
 	| index version |
@@ -142,4 +165,57 @@ SoilSourceStoreTest >> testVersionsSurviveGarbageCollection [
 	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 2' 'bar ^ 1' ).
 	self reopen.
 	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 2' 'bar ^ 1' )
+]
+
+{ #category : 'tests' }
+SoilSourceStoreTest >> testWindowDelaysWrites [
+
+	| index |
+	self useEpicea.
+	store window: 200 milliSeconds.
+	self write: 'bar ^ 1' to: #bar pointing: [ :new | index := new ].
+	self write: 'bar ^ 2' to: #bar pointing: [ :new | index := new ].
+	self assert: (store isProvisional: index).
+	self assert: (store versionAt: index) source equals: 'bar ^ 2'.
+	self waitUntil: [ store hasPendingChanges not ].
+	self assert: store writer stepCount equals: 1.
+	self deny: (store isProvisional: index).
+	self assert: (self sourcesFrom: index) equals: #( 'bar ^ 2' 'bar ^ 1' )
+]
+
+{ #category : 'helpers' }
+SoilSourceStoreTest >> useEpicea [
+	"Without Epicea writes are not delayed"
+
+	(EpMonitor hasCurrent and: [ EpMonitor current isEnabled ]) ifFalse: [ self skip: 'Epicea is not enabled' ]
+]
+
+{ #category : 'helpers' }
+SoilSourceStoreTest >> waitUntil: aBlock [
+
+	100 timesRepeat: [
+		aBlock value ifTrue: [ ^ self ].
+		20 milliSeconds wait ].
+	self fail: 'Waited too long'
+]
+
+{ #category : 'helpers' }
+SoilSourceStoreTest >> write: aString to: aSelector pointing: aBlock [
+
+	| version |
+	version := SoilCodeVersion new
+		           source: aString;
+		           protocol: #accessing;
+		           timestamp: 'stamp';
+		           yourself.
+	store
+		write: [ :model :transaction |
+			model
+				addVersion: version
+				toMethod: aSelector
+				isMeta: false
+				inClassNamed: #Foo
+				in: transaction ]
+		version: version
+		pointing: aBlock
 ]

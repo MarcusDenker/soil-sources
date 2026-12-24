@@ -1,5 +1,5 @@
 "
-I describe a class or trait: its definition string, the current SoilCodeVersion of its comment, and the SoilCodeMethods of both sides by selector.
+I describe a class or trait: its definition string, its SoilCodePackage and the name of its tag there, the current SoilCodeVersion of its comment, and the SoilCodeMethods of both sides by selector.
 "
 Class {
 	#name : 'SoilCodeClass',
@@ -9,7 +9,9 @@ Class {
 		'definition',
 		'comment',
 		'instanceMethods',
-		'classMethods'
+		'classMethods',
+		'package',
+		'tag'
 	],
 	#category : 'Soil-Sources-Model',
 	#package : 'Soil-Sources',
@@ -68,6 +70,18 @@ SoilCodeClass >> name: anObject [
 	name := anObject
 ]
 
+{ #category : 'accessing' }
+SoilCodeClass >> package [
+
+	^ package
+]
+
+{ #category : 'accessing' }
+SoilCodeClass >> package: anObject [
+
+	package := anObject
+]
+
 { #category : 'printing' }
 SoilCodeClass >> printOn: aStream [
 
@@ -76,4 +90,16 @@ SoilCodeClass >> printOn: aStream [
 		nextPut: $(;
 		nextPutAll: name asString;
 		nextPut: $)
+]
+
+{ #category : 'accessing' }
+SoilCodeClass >> tag [
+
+	^ tag
+]
+
+{ #category : 'accessing' }
+SoilCodeClass >> tag: anObject [
+
+	tag := anObject
 ]
