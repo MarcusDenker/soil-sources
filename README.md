@@ -9,7 +9,7 @@ Experimental. Needs Pharo 15 (it plugs into `SourcesManager`).
 ```smalltalk
 Metacello new
 	baseline: 'SoilSources';
-	repository: 'tonel:///path/to/soil-sources/src';
+	repository: 'github://MarcusDenker/soil-sources:master/src';
 	onConflictUseLoaded;
 	load.
 
