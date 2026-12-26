@@ -130,12 +130,10 @@ SoilCodeModel >> methodNamed: aSelector isMeta: isMeta inClassNamed: aName [
 
 { #category : 'private' }
 SoilCodeModel >> newIndexIn: aTransaction [
-	"A skip list, as the garbage collection of Soil can not process an index on a SoilBTree"
 
 	| index |
-	index := (SoilIndexedDictionary newWithBackend: SoilSkipList)
+	index := (SoilIndexedDictionary newWithBackend: SoilBTree)
 		         keySize: 128;
-		         maxLevel: 16;
 		         yourself.
 	aTransaction makeRoot: index.
 	^ index
