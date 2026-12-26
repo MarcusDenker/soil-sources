@@ -67,9 +67,21 @@ Epicea logs every change, so the database can be written later. A change waits u
 
 | | files | Soil |
 |---|---|---|
-| 20k random sources | 268 ms | 279 ms |
-| 5k timestamps | 1158 ms | 70 ms |
+| 20k random sources | 285 ms | 215 ms |
+| 5k timestamps | 1140 ms | 54 ms |
 | size | 53 MB | 131 MB |
+
+A read from Soil takes about 10 µs for any length, while the files get slower with the length of the source:
+
+| length of the source | files | Soil |
+|---|---|---|
+| up to 100 characters | 7.7 µs | 10.3 µs |
+| 101 to 200 | 11.3 µs | 10.3 µs |
+| 201 to 500 | 18.0 µs | 10.7 µs |
+| 501 to 1000 | 32.7 µs | 10.4 µs |
+| more than 1000 | 70.0 µs | 9.7 µs |
+
+This needs a Soil with [#1452](https://github.com/ApptiveGrid/Soil/pull/1452) (merged on 2026-12-26). Before, 20k random sources took 301 ms.
 
 `importAll` takes about 55 s.
 
@@ -77,7 +89,6 @@ Epicea logs every change, so the database can be written later. A change waits u
 
 - Writing a very large class is slow (12 ms at 500 methods, 38 ms at 1000): serializing a cluster takes quadratic time in the number of its references (`SoilNewClusterVersion>>referenceTo:for:`). Fix: [Soil #1453](https://github.com/ApptiveGrid/Soil/pull/1453).
 - The indexes of classes and packages use `SoilSkipList`, as `garbageCollect` fails on a database with a `SoilBTree` index (`SoilBTree` has no `acceptSoil:`). Fix: [Soil #1455](https://github.com/ApptiveGrid/Soil/pull/1455).
-- Reading a short source from Soil is slower than from the files: Soil fills a read buffer of 64 KB for each random read. Improvement: [Soil #1452](https://github.com/ApptiveGrid/Soil/pull/1452).
 - The database can be ahead of the image: changes are written although the image is then not saved.
 - Epicea does not log Metacello loads by default (`EpMonitor shouldLogMetacelloLoading`).
 - `FilesSourcesManager` still starts as the fallback, and creates empty `.sources`/`.changes` files if they are missing.
